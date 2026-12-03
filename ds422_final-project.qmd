@@ -1,0 +1,636 @@
+---
+title: "Identifying Poor Bus Access to Hospitals and Clinics for Elders on Oahu"
+author: Ashley Alfaro
+editor: visual
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-fold: true
+execute:
+  warning: false
+  message: false
+---
+
+## Background
+
+The elders being referred to in this project are those who can independently use TheBus, which makes them ineligible for TheHandi-Van (it requires a disability).
+
+There are senior transportation services kūpuna could use for non-emergency medical appointments at hospitals and clinics, such as:
+
+- Catholic Charities Hawaii Senior Transportation
+  - "Riders must be aged 60 or older and live independently in the community. Advance registration is required to use the service."
+- Certain Medicaid / Med-QUEST plans that provide transportation for seniors
+- Private NEMT providers
+- Volunteer Medical Escort
+
+While these will certainly help some kūpuna, they still leave out kūpuna who aren't registered, aren't on Medicaid, or can't afford a private ride. Also, having a service available isn't the same as being able to use it. Lack of awareness, registration, and advance scheduling can all be barriers to healthcare access.
+
+## Research Question
+
+Where do older adults who rely on public transit on Oahu have the poorest bus access to hospitals and primary health clinics?
+
+1.  How could this inform where supplemental senior transportation services are most needed?
+
+## Data
+
+- US Census tracts (via `tigris`)
+- American Community Survey (via `tidycensus`)
+  - 65+ population; 65+ householder without a vehicle
+- Hospitals and clinics on Oahu ([Honolulu GIS](https://honolulu-cchnl.opendata.arcgis.com/datasets/hospitals-and-clinics/explore?location=21.474750,-157.942850,10))
+  - Additional Oahu clinic data: Health Resources and Services Administration ([HRSA](https://data.hrsa.gov/data/download#:~:text=Health%20Center%20Program%20Service%20Delivery%20and%20Look%E2%80%93Alike%20Sites))
+- TheBus GTFS schedule, static ([TheBus](https://www.thebus.org/transitdata/production/previous.asp))
+- Bus routes ([Honolulu GIS](https://honolulu-cchnl.opendata.arcgis.com/datasets/bus-routes/explore?location=21.381248%2C-157.925971%2C11))
+- Oahu neighborhood boards ([Honolulu GIS](https://honolulu-cchnl.opendata.arcgis.com/datasets/f77ece67e30e46e7b38edac6d199aab5/explore?location=21.483400%2C-157.964000%2C10))
+- Oahu address points ([Honolulu GIS](https://honolulu-cchnl.opendata.arcgis.com/datasets/address-points-1/about))
+  - Structures in the City and County of Honolulu that have been assigned an address by the Department of Planning and Permitting.
+- Zone classification ([Honolulu GIS](https://honolulu-cchnl.opendata.arcgis.com/datasets/b07278fbf1844df4a0ffcf5cf809fdf6/explore?location=21.311925%2C-157.833470%2C14))
+  - Used to narrow the address points to residential housing only.
+
+## Methods Overview
+
+These are the steps I wanted to take for my project:
+
+1.  `tigris` to pull Oahu tracts and `tidycensus` to pull data for adults 65+ and for 65+ households without a vehicle.
+2.  `tidytransit` to read TheBus GTFS zip file, convert bus stops as spatial `sf` objects, and help with computing travel. 
+3.  Define destination bus stops, which are essentially bus stops that are near a hospital or clinic.
+4.  For a weekday midday, calculate how long it would take to get from every bus stop to the nearest destination
+5.  Calculate the share of addresses in each tract that has usable bus access
+6.  Rank tracts on three measures (older adult population, households without vehicle, lack of bus access)
+7.  Conduct hot spot analysis to see whether priority tracts are clustered or scattered.
+
+## Part 1: Preparing the Data
+
+### Libraries
+
+```{r}
+library(here)
+library(sf)
+library(tigris)
+library(tidytransit)
+library(tidyverse)
+library(tidycensus)
+library(mapview)
+library(leafsync)
+library(leafpop)
+library(spdep)
+library(rcartocolor)
+
+mapviewOptions(fgb = FALSE)
+```
+
+### Oahu Census Tracts
+
+Using `tigris`, I pull the tract shapes for Honolulu County, then use a bounding box to keep only the island of Oahu (this removes the northwestern Hawaiian islands).
+
+```{r}
+#| results: hide
+oahu_box <- st_as_sfc(st_bbox(c(xmin = -158.35, ymin = 21.2, xmax = -157.6, ymax = 21.8), crs = 4326)) |>
+  st_transform(32604)
+
+oahu_tract_shape <- tracts("HI", "Honolulu", year = 2023, cb = TRUE) |>
+  st_transform(32604) |>
+  st_filter(oahu_box) |>
+  select(GEOID)
+```
+
+Tract IDs aren't very readable, so I label each tract with its neighborhood board. I take one point inside each tract and see which board it falls in.
+
+```{r}
+boards <- st_read(here("data", "final", "oahu_neighborhood_boards.geojson"), quiet = TRUE) |>
+  st_transform(32604) |>
+  select(board = "towns")
+
+tract_boards <- suppressWarnings(st_point_on_surface(oahu_tract_shape["GEOID"])) |>
+  st_join(boards) |>
+  st_drop_geometry() |>
+  distinct(GEOID, .keep_all = TRUE)
+
+oahu_tract_shape <- left_join(oahu_tract_shape, tract_boards, by = "GEOID")
+```
+
+### ACS Data: 65+ Population
+
+Using `tidycensus`, I pull tract-level counts of the 65+ population (men: B01001_020-025; women: B01001_044-049).
+
+```{r}
+pop65 <- get_acs("tract", state = "HI", county = "Honolulu", year = 2023,
+                 variables = c(paste0("B01001_0", 20:25), paste0("B01001_0", 44:49))) |>
+  group_by(GEOID) |>
+  summarise(pop65 = sum(estimate))
+```
+
+### ACS Data: 65+ Households With and Without a Vehicle
+
+I also pull ACS data on households with a 65+ householder, with and without a vehicle, to compute the share of older households that don't have a vehicle in each tract.
+
+- `B25045_006`: Owner-occupied households with a 65+ householder and no vehicle available.
+- `B25045_010`: Owner-occupied households with a 65+ householder and 1 or more vehicles available.
+- `B25045_015`: Renter-occupied households with a 65+ householder and no vehicle available.
+- `B25045_019`: Renter-occupied households with a 65+ householder and 1 or more vehicles available.
+
+```{r}
+veh <- get_acs("tract", state = "HI", county = "Honolulu", year = 2023, output = "wide",
+               variables = c(own_no = "B25045_006", own_yes = "B25045_010",
+                             rent_no = "B25045_015", rent_yes = "B25045_019")) |>
+  transmute(GEOID,
+            hh65 = own_noE + own_yesE + rent_noE + rent_yesE,
+            hh65_novehicle = own_noE + rent_noE,
+            pct_novehicle = if_else(hh65 > 0, hh65_novehicle / hh65, NA_real_))
+```
+
+Now I join the ACS data to the tract shapes in one data frame called `oahu_tracts`. To avoid including tracts with airports or military bases, I drop any tracts with a 65+ population less than 50.
+
+```{r}
+oahu_tracts <- oahu_tract_shape |>
+  left_join(pop65, by = "GEOID") |>
+  left_join(veh, by = "GEOID") |> 
+  filter(pop65 >= 50)
+```
+
+### Mapping the ACS Data
+
+#### 65+ Population
+
+```{r}
+mapview(oahu_tracts, zcol = "pop65", col.regions = carto_pal(7, "Mint"), alpha.regions = 0.9,
+        lwd = 0, layer.name = "Total Count", label = "board")
+```
+
+Adults 65+ are concentrated on the eastern side of Oahu. In Central Oahu, the Aiea and Pearl City area has tracts with high counts of adults 65+. There are also smaller tracts in Waipahu and Mililani with high 65+ populations, along with parts of Ewa Beach, Kapolei, and Waianae.
+
+#### 65+ With No Vehicle
+
+```{r}
+mapview(oahu_tracts, zcol = "pct_novehicle", col.regions = carto_pal(7, "Mint"),
+        alpha.regions = 0.9, lwd = 0, layer.name = "% of 65+ households with no vehicle", label = "board")
+```
+
+The tracts with the higher shares of 65+ households without a vehicle are in the Honolulu area, specifically Chinatown-Downtown and Ala Moana-Kakaako.
+
+### TheBus GTFS Data
+
+GTFS is a standardized set of transit data that public transportation agencies publish under the General Transit Feed Specification. It can be used to figure out which bus to take and find the best routes. However, since the data is static and not live, it does not account for bus delays or cancellations.
+
+```{r}
+bus_gtfs <- read_gtfs(here("data", "final", "2026_08_BusSchedule_20260823_to_20261205.zip"))
+range(bus_gtfs$calendar$start_date, bus_gtfs$calendar$end_date)   # dates the feed covers
+
+bus_stops <- stops_as_sf(bus_gtfs$stops) |> st_transform(32604)
+```
+
+### Bus Routes
+
+```{r}
+routes <- st_read(here("data", "final", "oahu_bus_routes.geojson"), quiet = TRUE) |>
+  st_transform(32604)
+
+mapview(oahu_tracts, col.regions = "gray80", color = "gray65", lwd = 0.5, legend = FALSE) +
+  mapview(routes, color = "#d9561c", lwd = 1, layer.name = "Routes")
+```
+
+### Hospitals and Clinics
+
+Not all federally qualified health clinics are included in the Honolulu GIS data, so I use the HRSA data to add the clinics that are missing.
+
+#### Honolulu GIS Data
+
+```{r}
+facilities <- st_read(here("data", "final", "Hospitals_and_Clinics.geojson"), quiet = TRUE) |>
+  st_transform(32604)
+```
+
+#### HRSA Data
+
+I keep active, permanent health centers in Honolulu County and drop sites that aren't primary care (for example dental, school, and vision sites).
+
+```{r}
+hrsa <- read_csv(here("data", "final", "hrsa_health_centers.csv"), show_col_types = FALSE) |>
+  filter(`County Equivalent Name` == "Honolulu")
+
+coord_x <- "Geocoding Artifact Address Primary X Coordinate"
+coord_y <- "Geocoding Artifact Address Primary Y Coordinate"
+
+cand <- hrsa |>
+  filter(`Site Status Description` == "Active",
+         `Health Center Location Type Description` == "Permanent",
+         !str_detect(`Site Name`, regex("dental|dentist|school|vision|market|housing|education|street|pediatric|hau", ignore_case = TRUE)),
+         !is.na(.data[[coord_x]]), !is.na(.data[[coord_y]])) |>
+  st_as_sf(coords = c(coord_x, coord_y), crs = 4326) |>
+  transmute(name = `Site Name`, source = "HRSA") |>
+  st_transform(32604)
+```
+
+#### Combining the Two Sources
+
+I only add HRSA sites that are more than 150 meters from a facility already in the Honolulu layer (to avoid duplicates). Then I label each facility as a hospital or a clinic (in the Honolulu layer, `type` 1 is a hospital and `type` 2 is a clinic; all HRSA sites are clinics).
+
+```{r}
+new_fac <- cand[lengths(st_is_within_distance(cand, facilities, dist = 150)) == 0, ]
+
+facilities_all <- bind_rows(
+  facilities |> transmute(name, source = "City layer",
+                          facility_type = if_else(type == 1, "Hospital", "Clinic")),
+  new_fac |> mutate(facility_type = "Clinic")
+) |>
+  distinct(name, geometry, .keep_all = TRUE)
+
+facilities_all |> st_drop_geometry() |> count(facility_type)
+```
+
+```{r}
+mapview(oahu_tracts, col.regions = "gray80", color = "gray60", lwd = 0.5, legend = FALSE, label = NA) +
+  mapview(facilities_all, zcol = "facility_type", col.regions = c("blue", "red"), color = NA,
+          label = "name", cex = 4)
+```
+
+### Residential Address Points
+
+I originally planned to use the center point of each tract to measure bus access. But not everyone lives in the center of a tract, and some Oahu tracts are large and include the Koolau Range. So I use address points instead.
+
+The address file has over 200,000 points and is slow to read, so the first time I read it I save a fast copy (`addr.rds`) and use that after.
+
+```{r}
+#| include: false
+addr_file <- here("data", "final", "addr.rds")
+
+if (!file.exists(addr_file)) {
+  a <- read_sf(here("data", "final", "oahu_addresses_2020.geojson")) |>
+    st_transform(32604)
+  write_rds(st_sf(geometry = st_geometry(a)), addr_file)
+}
+
+addr <- read_rds(addr_file)
+```
+
+The address points include commercial buildings, so I use the Oahu zoning data to narrow them down to residential zones (residential, apartment, and mixed-use zones that allow housing).
+
+```{r}
+oahu_zones <- read_sf(here("data", "final", "oahu_zoning.geojson"))
+
+core  <- c("R-3.5", "R-5", "R-7.5", "R-10", "R-20", "A-1", "A-2", "A-3")
+mixed <- c("AMX-1", "AMX-2", "AMX-3", "ApartMix", "Apart", "ResMix")
+keep  <- c(core, mixed)
+
+res_zones <- oahu_zones |>
+  filter(zone_class %in% keep) |>
+  st_make_valid() |>
+  st_transform(st_crs(addr))
+
+addr <- addr |>
+  st_join(res_zones["zone_class"], join = st_within, left = FALSE)
+
+nrow(addr) # residential addresses used in the analysis
+```
+
+## Part 2: Analysis
+
+### Step 1: Bus Travel Times to Facilities
+
+#### Destination stops
+
+I define destination stops as bus stops within 400 meters (\~0.25 miles) of a hospital or clinic. The output below is the number of destination stops across all facilities.
+
+```{r}
+dest_stops <- function(fac) {
+  bus_stops |>
+    st_filter(fac, .predicate = st_is_within_distance, dist = 400) |>
+    pull(stop_name) |> unique()
+}
+
+length(dest_stops(facilities_all))
+```
+
+#### Fixing transfers
+
+TheBus's GTFS doesn't include information on transfers between stops, so the model may not allow transfers between nearby stops that have different IDs, such as two bays at a transit center. Without it, some bus trips look impossible or much longer than they really are. To fix this, I create a transfers table that allows a transfer between any two stops within 100 meters of each other, with a 2 minute minimum.
+
+```{r}
+near_stops <- st_is_within_distance(bus_stops, bus_stops, dist = 100)
+
+bus_gtfs$transfers <- tibble(from = rep(seq_along(near_stops), lengths(near_stops)),
+                             to   = unlist(near_stops)) |>
+  filter(from != to) |>
+  transmute(from_stop_id = bus_stops$stop_id[from],
+            to_stop_id   = bus_stops$stop_id[to],
+            transfer_type = 2L, # 2 = a transfer needs a minimum amount of time
+            min_transfer_time = 120) # seconds (2 min)
+
+nrow(bus_gtfs$transfers)
+```
+
+#### Choosing a time of day
+
+Using `tidytransit`, I will use the bus schedule for Wednesday, September 30, 2026, from 11 AM to 1 PM, as a typical weekday midday.
+
+```{r}
+stop_times <- filter_stop_times(bus_gtfs, "2026-09-30", 11 * 3600, 13 * 3600)
+```
+
+#### Calculating travel times
+
+For every bus stop, I calculate the shortest bus trip (in minutes) to a destination stop. I do this separately for hospitals and clinics and allow up to 2 transfers.
+
+```{r}
+stop_minutes <- function(fac) {
+  travel_times(stop_times, dest_stops(fac), arrival = TRUE, max_transfers = 2, stop_dist_check = FALSE) |>
+    group_by(from_stop_name) |>
+    summarise(minutes = as.numeric(min(travel_time)) / 60)
+}
+
+stops_hosp <- bus_stops |>
+  inner_join(stop_minutes(filter(facilities_all, facility_type == "Hospital")),
+             by = c("stop_name" = "from_stop_name"))
+
+stops_clin <- bus_stops |>
+  inner_join(stop_minutes(filter(facilities_all, facility_type == "Clinic")),
+             by = c("stop_name" = "from_stop_name"))
+```
+
+### Step 2: Address-Level Bus Access
+
+An address has **usable bus access** if:
+
+- A bus stop is within 400 meters (\~0.25 miles) of the address, and
+- The whole trip to the nearest hospital or clinic (walk + wait + ride) takes an hour or less.
+
+```{r}
+walk_speed <- 75    # meters per minute (~2.8 mph)
+wait_min   <- 10    # assumed average wait for the bus (minutes)
+max_walk   <- 400   # meters to the nearest stop
+max_total  <- 60    # walk + wait + ride (minutes)
+
+address_access <- function(stops_tt) {
+  near <- st_nearest_feature(addr, stops_tt)
+  d <- as.numeric(st_distance(addr, stops_tt[near, ], by_element = TRUE))
+  d <= max_walk & (d / walk_speed + wait_min + stops_tt$minutes[near]) <= max_total
+}
+
+addr$usable_hosp <- address_access(stops_hosp)
+addr$usable_clin <- address_access(stops_clin)
+```
+
+Then I summarize by tract: the number of residential addresses and the share with usable bus access.
+
+```{r}
+tract_access <- addr |>
+  st_join(oahu_tracts["GEOID"]) |>
+  st_drop_geometry() |>
+  filter(!is.na(GEOID)) |>
+  group_by(GEOID) |>
+  summarise(n_addr = n(),
+            pct_usable_hosp = mean(usable_hosp),
+            pct_usable_clin = mean(usable_clin))
+
+tracts <- left_join(oahu_tracts, tract_access, by = "GEOID")
+```
+
+```{r}
+#| include: false
+
+lowest_access <- function(usable_col, top = 10) {
+  tracts |>
+    st_drop_geometry() |>
+    filter(!is.na({{ usable_col }}), n_addr >= 20) |>   # skip tracts with very few addresses
+    transmute(Neighborhood = board,
+              Tract = GEOID,
+              `Addresses with usable access (%)` = round({{ usable_col }} * 100, 1),
+              `Residential addresses` = n_addr,
+              `Adults 65+` = pop65) |>
+    slice_min(`Addresses with usable access (%)`, n = top, with_ties = FALSE) |>
+    knitr::kable()
+}
+```
+
+#### Top 10 Tracts with Low Bus Access
+
+```{r}
+lowest_access(pct_usable_hosp)
+```
+
+In the hospital table, all 10 of the tracts with the lowest bus access have 0% of addresses with usable access, meaning no residential address can get to a hospital within an hour by bus. Seven of them are on the Waianae coast (six Waianae tracts and one Nanakuli-Maili tract), which makes sense since there aren't any hospitals nearby. A lot of older adults live in these tracts, like 1,004 adults 65+ in one Waianae tract and 971 in Nanakuli-Maili, so many kūpuna could be affected. Pearl City, Kahaluu, and the North Shore also show up on the list.
+
+```{r}
+lowest_access(pct_usable_clin)
+```
+
+The clinic table looks different. Only two tracts (Pearl City and Nanakuli-Maili) have 0% access, and the rest are low but not zero, ranging from 1.4% to 13.7%. Waianae only shows up once here, while Mililani Mauka, Kaneohe, and Hawaii Kai appear instead, so poor clinic access is more spread out across Central Oahu and the Windward side. Some of these tracts also have a lot of older adults, like 1,113 adults 65+ in the Mililani-Waipio-Melemanu tract, so even tracts with a small share of access could leave many kūpuna without a good bus option.
+
+### Step 3: Priority Scores
+
+Each tract is ranked (as a percentile using `dplyr`) on three measures:
+
+1.  Size of the 65+ population
+2.  Share of 65+ households without a vehicle
+3.  Share of addresses *without* usable bus access
+
+A percentile rank compares one area to all the others on a scale from 0 to 100. If a tract ranks in the 60th percentile for lack of bus access, it means 60% of other tracts have better bus access than this one does.
+
+The ranks are weighted to put the most emphasis on transportation access (50%), then vehicle access (30%), then population size (20%). A tract could have a very large older adult population but good bus access, and I don't want that to rank as high priority. Tracts in the top 20% of scores are flagged as **priority tracts**.
+
+```{r}
+make_priority <- function(usable_col) {
+  tracts |>
+    filter(pop65 > 0, !is.na(pct_novehicle), !is.na({{ usable_col }})) |>
+    mutate(pct_no_bus = 1 - {{ usable_col }},
+           rank_pop = percent_rank(pop65),
+           rank_veh = percent_rank(pct_novehicle),
+           rank_bus = percent_rank(pct_no_bus),
+           score = (0.2 * rank_pop) + (0.3 * rank_veh) + (0.5 * rank_bus),
+           priority = score >= quantile(score, 0.8))
+}
+
+priority_clin <- make_priority(pct_usable_clin)
+priority_hosp <- make_priority(pct_usable_hosp)
+```
+
+### Step 4: Hot Spot Analysis
+
+The priority maps can't answer one question: do nearby tracts look alike? Hot spot analysis checks whether high priority is concentrated in particular parts of Oahu or scattered. Each tract gets a z-score:
+
+- **High positive** (about 1.96 or more): a **hot spot**, a tract with a high priority score surrounded by other high-score tracts.
+- **High negative** (about -1.96 or less): a **cold spot**, a cluster of low-priority tracts.
+- **In between:** no statistically clear pattern.
+
+The z-score adds up the priority scores of a tract and its neighbors (the `k` nearest tracts) and compares that total to what you'd expect if high and low scores were randomly shuffled across the island.
+
+The number of neighbors matters. A small `k` gives a neighborhood-level view but is more sensitive to noise, while a larger `k` gives a broader, regional view. To check that the results are stable, I test three values: 6, 8, and 10.
+
+```{r}
+hotspots <- function(pr, k) {
+  coords <- pr |> st_geometry() |> st_centroid() |> st_coordinates()
+  lw <- nb2listw(include.self(knn2nb(knearneigh(coords, k = k))), style = "B")
+
+  pr |> mutate(k = k,
+               gi_z = as.numeric(localG(score, lw)),
+               cluster = cut(gi_z, c(-Inf, -2.58, -1.96, 1.96, 2.58, Inf),
+                             labels = c("Cold spot (99%)", "Cold spot (95%)", "Not significant",
+                                        "Hot spot (95%)", "Hot spot (99%)")))
+}
+
+ks <- c(6, 8, 10)
+hot_clin <- map(ks, \(k) hotspots(priority_clin, k)) |> bind_rows()
+hot_hosp <- map(ks, \(k) hotspots(priority_hosp, k)) |> bind_rows()
+```
+
+## Part 3: Results
+
+```{r}
+#| include: false
+# Helper functions for the interactive maps below
+
+access_map <- function(pr, fac_type) {
+  fill <- "Addresses without usable bus access (%)"
+
+  d <- pr |>
+    transmute(Tract = board,
+              `Addresses without usable bus access (%)` = round(pct_no_bus * 100, 1),
+              `Residential addresses` = n_addr,
+              `Adults 65+` = pop65)
+  fac <- filter(facilities_all, facility_type == fac_type)
+
+  mapview(tracts, col.regions = "grey95", color = "white", lwd = 0.3,
+          legend = FALSE, popup = FALSE, label = NA, layer.name = "Tracts (no data)",
+          map.types = "CartoDB.Positron") +
+    mapview(d, zcol = fill, layer.name = "% without usable bus access",
+            col.regions = carto_pal(7, "Mint"), at = seq(0, 100, length.out = 8),
+            color = "white", lwd = 0.3, alpha.regions = 1,
+            label = paste0(d$Tract, ": ", d[[fill]], "%"),
+            popup = popupTable(d, row.numbers = FALSE, feature.id = FALSE)) +
+    mapview(routes, color = "#ffb696", lwd = 0.8, layer.name = "Routes", label=NA) +
+    mapview(fac, col.regions = "#ff5b14", color = "white", cex = 4, layer.name = paste0(fac_type, "s"),
+            label = fac$name, popup = popupTable(fac, zcol = "name", row.numbers = FALSE, feature.id = FALSE))
+}
+
+tract_map <- function(pr, unusable_col, fac_type, fac_color, fill = "Priority score") {
+  d <- pr |>
+    transmute(Tract = board,
+              `Priority score` = round(score, 2),
+              `Top 20%` = if_else(priority, "Yes", "No"),
+              `Adults 65+` = pop65,
+              `65+ households without a vehicle (%)` = round(pct_novehicle * 100, 1),
+              `Addresses without usable bus access (%)` = round({{ unusable_col }} * 100, 1))
+  d_top <- d[pr$priority, ]
+  fac   <- filter(facilities_all, facility_type == fac_type)
+
+  pal  <- carto_pal(7, "Mint")
+  brks <- seq(min(d[[fill]], na.rm = TRUE), max(d[[fill]], na.rm = TRUE), length.out = 8)
+  pop  <- \(x) leafpop::popupTable(x, row.numbers = FALSE, feature.id = FALSE)
+  lab  <- \(x) paste0(x$Tract, ": ", x[[fill]])
+
+  mapview(tracts, col.regions = "grey85", color = "white", lwd = 0.3,
+          legend = FALSE, popup = FALSE, layer.name = "Tracts (no data)",
+          map.types = "CartoDB.Positron", label = NA) +
+    mapview(d, zcol = fill, layer.name = fill, col.regions = pal, at = brks,
+            color = "white", lwd = 0.3, alpha.regions = 1,
+            label = lab(d), popup = pop(d)) +
+    mapview(d_top, zcol = fill, layer.name = "Top 20% priority tracts", col.regions = pal, at = brks,
+            color = "black", lwd = 2.5, alpha.regions = 0.85, legend = FALSE,
+            label = lab(d_top), popup = pop(d_top)) +
+    mapview(routes, color = "#ffb696", lwd = 0.8, layer.name = "Routes", label = NA) +
+    mapview(fac, col.regions = fac_color, color = "white", cex = 4, layer.name = paste0(fac_type, "s"),
+            label = fac$name, popup = leafpop::popupTable(fac, zcol = "name", row.numbers = FALSE, feature.id = FALSE))
+}
+
+hot_map <- function(hot, k_val, fac_type) {
+  d <- hot |>
+    filter(k == k_val) |>
+    transmute(Tract = board,
+              `Priority score` = round(score, 2),
+              `Gi* z-score` = round(gi_z, 2),
+              Cluster = droplevels(cluster))
+  fac <- filter(facilities_all, facility_type == fac_type)
+
+  mapview(d, zcol = "Cluster", layer.name = paste0("Hot spots (k = ", k_val, ")"),
+          col.regions = unname(cluster_cols[levels(d$Cluster)]),
+          color = "white", lwd = 0.3, alpha.regions = 0.85,
+          label = d$Tract, popup = popupTable(d, row.numbers = FALSE, feature.id = FALSE),
+          map.types = "CartoDB.Positron") +
+    mapview(fac, col.regions = "black", color = "white", cex = 4, layer.name = paste0(fac_type, "s"),
+            label = fac$name, popup = popupTable(fac, zcol = "name", row.numbers = FALSE, feature.id = FALSE))
+}
+```
+
+<!--### Addresses Without Usable Bus Access
+
+These maps show, for each tract, the share of residential addresses without usable bus access. Darker means more addresses without access.-->
+
+```{r}
+#| include: false
+
+access_map(priority_hosp, "Hospital")
+```
+
+```{r}
+#| include: false
+
+access_map(priority_clin, "Clinic")
+```
+
+<!--Tracts along Waianae coast and in central Oahu (Mililani, Waipio, Pearl City) have a high percentage of addresses without usable bus access. There are also tracts in Hawaii Kai and in Kaneohe and Kahaluu area. 
+-->
+
+### Priority Tracts: Top 20% of Priority Scores
+
+Tracts outlined in black are the top 20%.
+
+#### Hospitals
+
+```{r}
+tract_map(priority_hosp, pct_no_bus, "Hospital", "#ff601c")
+```
+
+Most tracts along the Waianae coast are marked as priority. This doesn't surprise me considering there aren't any hospitals near Waianae. Tracts on the North Shore are also in the top 20% of need. There are other notable clusters of priority tracts in East Honolulu/Hawaii Kai, the Windward side, the Pearl City area, Waipahu, and the Mililani and Waipio area.
+
+#### Clinics
+
+```{r}
+tract_map(priority_clin, pct_no_bus, "Clinic", "#ff601c")
+```
+
+The top 20% for clinics are similar to the ones for hospitals. However, fewer tracts on the Waianae coast are marked as priority. Other than that, priority tracts still cluster in the same parts of the island, which highlights the need for supplemental senior transportation. 
+
+For both maps, it's interesting that there are hospitals/clinics located inside or near a tract that is in the top 20%. 
+
+### Hot Spots
+
+Hot spots (red) are clusters of high-priority tracts, and cold spots (blue) are clusters of low-priority tracts. The maps are synced, so they zoom and pan together. Hospitals are on the left and clinics are on the right (`k` = 8).
+
+```{r}
+#| include: false
+
+cluster_cols <- c("Cold spot (99%)" = "#2166ac", "Cold spot (95%)" = "#92c5de",
+                  "Not significant" = "grey90",
+                  "Hot spot (95%)" = "#f4a582", "Hot spot (99%)" = "#b2182b")
+```
+
+```{r}
+sync(hot_map(hot_hosp, 8, "Hospital"),
+     hot_map(hot_clin, 8, "Clinic"))
+```
+
+For hospital access, the hot spots are tracts along the Waianae coast, East Honolulu/Hawaii Kai, and some tracts on the Windward side of Oahu. The cold spots (clusters of low-priority tracts) are in the urban Honolulu/Waikiki area. As for clinic access, the clustering for hot spots are similar to the hospitals, except none of the tracts along Waianae coast are marked as hot spots. Interestingly, overall high-need for both hospitals and clinics would be in East Honolulu and Kaneohe and Kahaluu area.
+
+## Takeaways
+
+- High-need tracts are clustered, not scattered.
+  - The Waianae coast, East Honolulu/Hawaii Kai, and parts of the Windward side show up as hot spots for hospital access. Because the problem is regional, supplemental senior transportation could be planned for whole areas instead of tract by tract.
+  - But tracts identified as cold spots (low priority scores clustered together) shouldn't mean that supplemental senior transporation isn't needed there. 
+- Hospitals and clinics tell different stories.
+  - Fewer tracts on the Waianae coast that are priority tracts for clinics in comparison to hospitals. This suggests local clinics help there, but hospital access is still a gap.
+- Being near a facility doesn't mean usable access.
+  - Some priority tracts have a hospital/clinic inside them or nearby, but the bus still doesn't get older adults there within a reasonable time.
+- These priority tracts could help programs like Catholic Charities and Medicaid transportation decide where to focus outreach and registration, since awareness and sign-up are barriers.
+
+## Limitations
+
+- The bus schedule is static, so it doesn't account for delays or cancellations, and I only looked at one weekday midday window.
+- Each address is matched to its nearest bus stop, which may not be the stop with the best connection.
+- Households without a vehicle are a stand-in for older adults who rely on the bus, since the data can't show who actually rides.
+- The data can't show who is registered for or eligible for supplemental services, so the results show potential need, not actual unmet need.
+- The priority score depends on the weights I chose (20% population, 30% vehicles, 50% bus access), and other weights could change which tracts rank highest.
+
+## Next Steps
+
+- Add ACS layers on poverty and Medicaid coverage for adults 65+ to see where free or low-cost rides matter most.
+- Compare results at other time cutoffs (like 45 minutes maximum for bus trip) and other times of day.
